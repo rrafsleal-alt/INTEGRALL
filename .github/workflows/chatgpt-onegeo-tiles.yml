@@ -1,0 +1,59 @@
+name: ChatGPT ONEGEO tiles
+
+on:
+  push:
+    branches:
+      - chatgpt-cad-temp-20261208
+
+permissions:
+  contents: read
+
+jobs:
+  fetch-tiles:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download public map vector tiles
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p payload/tiles
+          python3 - <<'PY'
+          import json, math, pathlib, requests
+          out=pathlib.Path('payload')
+          style_url='https://map.onegeo.co/js/maplibre-styles/urban-select.json'
+          style_response=requests.get(style_url,timeout=120)
+          style_response.raise_for_status()
+          style=style_response.json()
+          tilejson_url=style['sources']['onegeo']['url']
+          tilejson_response=requests.get(tilejson_url,timeout=120)
+          tilejson_response.raise_for_status()
+          (out/'style.json').write_bytes(style_response.content)
+          (out/'tilejson.json').write_bytes(tilejson_response.content)
+          tilejson=tilejson_response.json()
+          template=tilejson['tiles'][0]
+          west,south,east,north=(-78.49134,-0.20266,-78.48413,-0.19721)
+          def lon_to_x(lon,z): return int(math.floor((lon+180.0)/360.0*(1<<z)))
+          def lat_to_y(lat,z):
+              lat_r=math.radians(lat)
+              return int(math.floor((1.0-math.asinh(math.tan(lat_r))/math.pi)/2.0*(1<<z)))
+          manifest=[]
+          for z in (14,15,16,17):
+              x0,x1=lon_to_x(west,z),lon_to_x(east,z)
+              y0,y1=lat_to_y(north,z),lat_to_y(south,z)
+              for x in range(x0,x1+1):
+                  for y in range(y0,y1+1):
+                      url=template.replace('{z}',str(z)).replace('{x}',str(x)).replace('{y}',str(y))
+                      response=requests.get(url,timeout=120)
+                      file_path=out/'tiles'/f'{z}_{x}_{y}.pbf'
+                      file_path.write_bytes(response.content)
+                      manifest.append({'z':z,'x':x,'y':y,'status':response.status_code,'bytes':len(response.content),'content_type':response.headers.get('content-type'),'file':str(file_path)})
+          (out/'manifest.json').write_text(json.dumps(manifest,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chatgpt-onegeo-tiles-20261208
+          path: payload
+          retention-days: 1
+          compression-level: 0
