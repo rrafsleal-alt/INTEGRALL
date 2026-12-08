@@ -1,0 +1,109 @@
+name: ChatGPT CAD asset fetch
+
+on:
+  push:
+    branches:
+      - chatgpt-cad-temp-20261208
+
+permissions:
+  contents: read
+
+jobs:
+  fetch-assets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout temporary branch
+        uses: actions/checkout@v4
+
+      - name: Download DWG converter and geographic source data
+        shell: bash
+        run: |
+          set -u
+          mkdir -p payload/onegeo payload/osm payload/logs
+
+          curl_retry() {
+            local out="$1"; shift
+            curl -fL --retry 5 --retry-all-errors --connect-timeout 20 --max-time 300 "$@" -o "$out"
+          }
+
+          curl_retry payload/libredwg_ubuntu24.tar.gz \
+            https://raw.githubusercontent.com/Long68-code/claude-dwg-assets/main/libredwg_ubuntu24.tar.gz
+
+          curl_retry payload/onegeo/map.html \
+            'https://map.onegeo.co/?region=-78.49134,-0.20266,-78.48413,-0.19721&mode=3d#16.36/-0.199969/-78.489477/0/45'
+          curl_retry payload/onegeo/config.js https://map.onegeo.co/config.js || true
+          curl_retry payload/onegeo/index.js https://map.onegeo.co/index.js || true
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import re, urllib.parse, urllib.request
+          html = Path('payload/onegeo/map.html').read_text('utf-8', errors='ignore')
+          urls = []
+          for attr in ('src', 'href'):
+              urls += re.findall(rf'{attr}=["\']([^"\']+)["\']', html, flags=re.I)
+          seen = set()
+          for u in urls:
+              if not (u.endswith('.js') or '.js?' in u or u.endswith('.css') or '.css?' in u):
+                  continue
+              full = urllib.parse.urljoin('https://map.onegeo.co/', u)
+              if full in seen:
+                  continue
+              seen.add(full)
+              safe = re.sub(r'[^A-Za-z0-9._-]+', '_', urllib.parse.urlparse(full).path.strip('/')) or 'asset'
+              out = Path('payload/onegeo') / safe
+              try:
+                  with urllib.request.urlopen(full, timeout=120) as r:
+                      out.write_bytes(r.read())
+                  print(full, '->', out)
+              except Exception as e:
+                  print('FAILED', full, e)
+          PY
+
+          curl -L --retry 5 --retry-all-errors --connect-timeout 20 --max-time 300 \
+            'https://api.openstreetmap.org/api/0.6/map?bbox=-78.49134,-0.20266,-78.48413,-0.19721' \
+            -D payload/osm/osm-map.headers -o payload/osm/osm-map.xml || true
+
+          python3 - <<'PY'
+          import urllib.parse, urllib.request
+          from pathlib import Path
+          query='[out:json][timeout:180];(way["building"](-0.20266,-78.49134,-0.19721,-78.48413);relation["building"](-0.20266,-78.49134,-0.19721,-78.48413););out tags geom;'
+          endpoints=[
+            'https://overpass-api.de/api/interpreter',
+            'https://overpass.kumi.systems/api/interpreter',
+            'https://overpass.private.coffee/api/interpreter',
+          ]
+          for i, endpoint in enumerate(endpoints,1):
+              try:
+                  data=urllib.parse.urlencode({'data':query}).encode()
+                  req=urllib.request.Request(endpoint,data=data,headers={'User-Agent':'ChatGPT-CAD-reconstruction/1.0'})
+                  with urllib.request.urlopen(req,timeout=240) as r:
+                      body=r.read()
+                  Path(f'payload/osm/overpass-{i}.json').write_bytes(body)
+                  print('OVERPASS OK',endpoint,len(body))
+                  break
+              except Exception as e:
+                  Path(f'payload/logs/overpass-{i}.txt').write_text(f'{endpoint}\n{e}\n')
+          PY
+
+          for url in \
+            'https://data.onegeo.co/api/?token=b0ce721f1d4a4f29&bbox=-78.49134,-0.20266,-78.48413,-0.19721' \
+            'https://api.onegeo.co/' \
+            'https://api.onegeo.co/openapi.json' \
+            'https://api.onegeo.co/docs'; do
+            key=$(printf '%s' "$url" | sha256sum | cut -c1-12)
+            curl -L --retry 2 --connect-timeout 20 --max-time 300 \
+              -D "payload/onegeo/${key}.headers" "$url" -o "payload/onegeo/${key}.body" || true
+          done
+
+          find payload -type f -maxdepth 3 -print0 | sort -z | xargs -0 sha256sum > payload/SHA256SUMS.txt
+          find payload -type f -printf '%p %s bytes\n' | sort > payload/CONTENTS.txt
+
+      - name: Upload conversion assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: chatgpt-cad-assets-20261208
+          path: payload
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 1
