@@ -1,0 +1,43 @@
+name: ChatGPT ONEGEO inspect
+
+on:
+  push:
+    branches:
+      - chatgpt-cad-temp-20261208
+
+permissions:
+  contents: read
+
+jobs:
+  inspect-onegeo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download public map styles and client scripts
+        shell: bash
+        run: |
+          set -u
+          mkdir -p payload/styles payload/scripts payload/headers
+          base='https://map.onegeo.co'
+          for path in \
+            '/js/maplibre-styles/urban-select.json' \
+            '/js/maplibre-styles/urban.json' \
+            '/js/maplibre-styles/dusk-select.json' \
+            '/js/maplibre-styles/dusk.json' \
+            '/one.min.js' \
+            '/js/Selection.js' \
+            '/js/stats.js' \
+            '/js/Bounds.js' \
+            '/js/search/search.js'; do
+            name=$(printf '%s' "$path" | sed 's#^/##; s#/#_#g')
+            curl -fL --retry 4 --retry-all-errors --connect-timeout 20 --max-time 180 \
+              "$base$path" -D "payload/headers/${name}.headers" -o "payload/scripts/${name}" || true
+          done
+          find payload -type f -printf '%p %s bytes\n' | sort > payload/CONTENTS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chatgpt-onegeo-inspect-20261208
+          path: payload
+          retention-days: 1
+          compression-level: 6
