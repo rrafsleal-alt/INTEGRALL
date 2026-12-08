@@ -1,0 +1,77 @@
+name: ChatGPT ONEGEO tiles browser session
+
+on:
+  push:
+    branches:
+      - chatgpt-cad-temp-20261208
+
+permissions:
+  contents: read
+
+jobs:
+  fetch-tiles:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download public map tiles with browser session
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -u
+          mkdir -p payload/tiles
+          python3 - <<'PY'
+          import json, math, pathlib, requests, traceback
+          out=pathlib.Path('payload')
+          session=requests.Session()
+          session.headers.update({
+              'User-Agent':'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/147.0 Safari/537.36',
+              'Accept':'application/json,text/plain,*/*',
+              'Referer':'https://map.onegeo.co/',
+              'Origin':'https://map.onegeo.co',
+              'Sec-Fetch-Site':'same-site',
+              'Sec-Fetch-Mode':'cors',
+              'Sec-Fetch-Dest':'empty',
+          })
+          manifest=[]
+          try:
+              page=session.get('https://map.onegeo.co/',timeout=120)
+              (out/'map.status.txt').write_text(f'{page.status_code}\n{dict(page.headers)}\n{session.cookies.get_dict()}\n')
+              style_response=session.get('https://map.onegeo.co/js/maplibre-styles/urban-select.json',timeout=120)
+              (out/'style.status.txt').write_text(f'{style_response.status_code}\n{dict(style_response.headers)}\n')
+              (out/'style.body').write_bytes(style_response.content)
+              style_response.raise_for_status()
+              style=style_response.json()
+              tilejson_url=style['sources']['onegeo']['url']
+              tilejson_response=session.get(tilejson_url,timeout=120)
+              (out/'tilejson.status.txt').write_text(f'{tilejson_response.status_code}\n{dict(tilejson_response.headers)}\n')
+              (out/'tilejson.body').write_bytes(tilejson_response.content)
+              tilejson_response.raise_for_status()
+              tilejson=tilejson_response.json()
+              template=tilejson['tiles'][0]
+              west,south,east,north=(-78.49134,-0.20266,-78.48413,-0.19721)
+              def lon_to_x(lon,z): return int(math.floor((lon+180.0)/360.0*(1<<z)))
+              def lat_to_y(lat,z):
+                  lat_r=math.radians(lat)
+                  return int(math.floor((1.0-math.asinh(math.tan(lat_r))/math.pi)/2.0*(1<<z)))
+              for z in (14,15,16,17):
+                  x0,x1=lon_to_x(west,z),lon_to_x(east,z)
+                  y0,y1=lat_to_y(north,z),lat_to_y(south,z)
+                  for x in range(x0,x1+1):
+                      for y in range(y0,y1+1):
+                          url=template.replace('{z}',str(z)).replace('{x}',str(x)).replace('{y}',str(y))
+                          response=session.get(url,timeout=120)
+                          file_path=out/'tiles'/f'{z}_{x}_{y}.pbf'
+                          file_path.write_bytes(response.content)
+                          manifest.append({'z':z,'x':x,'y':y,'status':response.status_code,'bytes':len(response.content),'content_type':response.headers.get('content-type'),'file':str(file_path)})
+          except Exception:
+              (out/'error.txt').write_text(traceback.format_exc())
+          (out/'manifest.json').write_text(json.dumps(manifest,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: chatgpt-onegeo-tiles-browser-20261208
+          path: payload
+          retention-days: 1
+          compression-level: 0
